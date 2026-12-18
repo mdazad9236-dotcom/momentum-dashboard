@@ -166,7 +166,7 @@ class AngelOneService:
     def get_quote(self, symbol, token, exchange="NSE"):
         result = self.get_quotes([{"symbol": symbol, "token": token, "exchange": exchange}])
         row = result.get("quotes", [{}])[0] if result.get("quotes") else {}
-        return {"success": bool(result.get("success")), "symbol": symbol, "token": str(token), "exchange": exchange, "data": {"fetched": [row] if row else []}, "message": result.get("message", "")}
+        return {"success": bool(result.get("success") and row), "symbol": symbol, "token": str(token), "exchange": exchange, "data": {"fetched": [row] if row else []}, "message": result.get("message", "")}
 
     def get_ltp(self, exchange, tradingsymbol, symboltoken):
         result = self.get_quote(tradingsymbol, symboltoken, exchange)
