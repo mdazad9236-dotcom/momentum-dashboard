@@ -269,7 +269,7 @@ class AngelScanner:
             x10 = X10Engine().analyze({**analysis, "price": analysis.get("price", 0)})
             if not x10:
                 return None
-            return {
+            result = {
                 "symbol": symbol, "token": "", "name": symbol, "price": analysis.get("price", 0),
                 "technical_score": analysis.get("technical_score", 0), "x10_score": x10.get("x10_score", 0),
                 "base_x10_score": x10.get("base_x10_score", 0), "success_probability": None,
