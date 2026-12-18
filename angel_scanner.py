@@ -242,64 +242,60 @@ class AngelScanner:
         return results
 
     @classmethod
+    @classmethod
     def _yahoo_candidate(cls, symbol):
         cache_key = f"{symbol}.NS"
-        with cls._yahoo_lock:
-            cached = cls._yahoo_cache.get(cache_key)
-            if cached and time.time() - cached["saved_at"] < cls._yahoo_cache_ttl:
-                return dict(cached["result"])
-            if cls._yahoo_is_cooling_down():
-                wait_left = max(1, int(cls._yahoo_cooldown_until - time.time()))
-                print(f"[YAHOO] Skipping {symbol}; provider cooldown has {wait_left}s remaining.")
-                return None
-            try:
+        try:
+            with cls._yahoo_lock:
+                cached = cls._yahoo_cache.get(cache_key)
+                if cached and time.time() - cached["saved_at"] < cls._yahoo_cache_ttl:
+                    return dict(cached["result"])
+                if cls._yahoo_is_cooling_down():
+                    wait_left = max(1, int(cls._yahoo_cooldown_until - time.time()))
+                    print(f"[YAHOO] Skipping {symbol}; provider cooldown has {wait_left}s remaining.")
+                    return None
                 history = yf.Ticker(cache_key).history(period="1y", interval="1d", auto_adjust=False)
-            except Exception as error:
-                if cls._is_yahoo_rate_limited(error):
-                    cls._activate_yahoo_cooldown(error)
-                print(f"[YAHOO] {symbol} request failed: {error}")
-                return None
-            if history is None or history.empty:
-                # yfinance can suppress HTTP exceptions and return an empty frame.
-                # Do not assume every empty response is a block; inspect its logs/errors separately.
-                return None
-            analysis = TechnicalAnalyzer(history).calculate()
-            if not analysis:
-                return None
-            x10 = X10Engine().analyze({**analysis, "price": analysis.get("price", 0)})
-            if not x10:
-                return None
-            result = {
-                "symbol": symbol, "token": "", "name": symbol, "price": analysis.get("price", 0),
-                "technical_score": analysis.get("technical_score", 0), "x10_score": x10.get("x10_score", 0),
-                "base_x10_score": x10.get("base_x10_score", 0), "success_probability": None,
-                "probability_status": x10.get("probability_status", "NOT CALIBRATED - X10 SCORE IS NOT A WIN PROBABILITY"),
-                "decision_status": x10.get("decision_status", "NOT ACTIONABLE"),
-                "signal": x10.get("signal", "AVOID"), "early_momentum_score": x10.get("early_momentum_score", 0),
-                "momentum_stage": x10.get("momentum_stage", "NOT EARLY"),
-                "early_momentum_reasons": x10.get("early_momentum_reasons", []),
-                "validation": x10.get("validation", []), "why_buy": x10.get("why_buy", ""),
-                "why_not_buy": x10.get("why_not_buy", ""),
-                "entry": x10.get("entry", 0), "entry_low": x10.get("entry_low", 0), "entry_high": x10.get("entry_high", 0),
-                "stop_loss": x10.get("stop_loss", 0), "target": x10.get("target", 0),
-                "target_1": x10.get("target_1", 0), "target_2": x10.get("target_2", 0),
-                "risk": x10.get("risk", 0), "reward": x10.get("reward", 0),
-                "risk_reward": x10.get("risk_reward", "1:0"), "risk_reward_value": x10.get("risk_reward_value", 0),
-                "risk_reward_display": x10.get("risk_reward_display", x10.get("risk_reward", "1:0")),
-                "trailing_stop": x10.get("trailing_stop", 0), "chase_price": x10.get("chase_price", 0),
-                "dont_chase": x10.get("dont_chase", False), "setup_quality": x10.get("setup_quality", "WEAK"),
-                "trend": analysis.get("trend", "Neutral"), "momentum": analysis.get("momentum", "Neutral"),
-                "rsi": analysis.get("rsi", 0), "ema20": analysis.get("ema20", 0), "ema50": analysis.get("ema50", 0),
-                "ema200": analysis.get("ema200", 0), "macd": analysis.get("macd", 0), "macd_signal": analysis.get("macd_signal", 0),
-                "macd_histogram": analysis.get("macd_histogram", 0), "adx": analysis.get("adx", 0),
-                "plus_di": analysis.get("plus_di", 0), "minus_di": analysis.get("minus_di", 0),
-                "support": analysis.get("support", 0), "resistance": analysis.get("resistance", 0),
-                "volume_ratio": analysis.get("volume_ratio", 0), "atr": analysis.get("atr", 0),
-                "52_week_high": analysis.get("52_week_high", 0), "52_week_low": analysis.get("52_week_low", 0),
-                "scan_time": 0, "data_source": "YAHOO FALLBACK",
-            }
-            cls._yahoo_cache[cache_key] = {"saved_at": time.time(), "result": result}
-            return result
+                if history is None or history.empty:
+                    # yfinance can suppress HTTP exceptions and return an empty frame.
+                    # Do not treat every empty response as a provider block.
+                    return None
+                analysis = TechnicalAnalyzer(history).calculate()
+                if not analysis:
+                    return None
+                x10 = X10Engine().analyze({**analysis, "price": analysis.get("price", 0)})
+                if not x10:
+                    return None
+                result = {
+                    "symbol": symbol, "token": "", "name": symbol, "price": analysis.get("price", 0),
+                    "technical_score": analysis.get("technical_score", 0), "x10_score": x10.get("x10_score", 0),
+                    "base_x10_score": x10.get("base_x10_score", 0), "success_probability": None,
+                    "probability_status": x10.get("probability_status", "NOT CALIBRATED - X10 SCORE IS NOT A WIN PROBABILITY"),
+                    "decision_status": x10.get("decision_status", "NOT ACTIONABLE"),
+                    "signal": x10.get("signal", "AVOID"), "early_momentum_score": x10.get("early_momentum_score", 0),
+                    "momentum_stage": x10.get("momentum_stage", "NOT EARLY"),
+                    "early_momentum_reasons": x10.get("early_momentum_reasons", []),
+                    "validation": x10.get("validation", []), "why_buy": x10.get("why_buy", ""),
+                    "why_not_buy": x10.get("why_not_buy", ""),
+                    "entry": x10.get("entry", 0), "entry_low": x10.get("entry_low", 0), "entry_high": x10.get("entry_high", 0),
+                    "stop_loss": x10.get("stop_loss", 0), "target": x10.get("target", 0),
+                    "target_1": x10.get("target_1", 0), "target_2": x10.get("target_2", 0),
+                    "risk": x10.get("risk", 0), "reward": x10.get("reward", 0),
+                    "risk_reward": x10.get("risk_reward", "1:0"), "risk_reward_value": x10.get("risk_reward_value", 0),
+                    "risk_reward_display": x10.get("risk_reward_display", x10.get("risk_reward", "1:0")),
+                    "trailing_stop": x10.get("trailing_stop", 0), "chase_price": x10.get("chase_price", 0),
+                    "dont_chase": x10.get("dont_chase", False), "setup_quality": x10.get("setup_quality", "WEAK"),
+                    "trend": analysis.get("trend", "Neutral"), "momentum": analysis.get("momentum", "Neutral"),
+                    "rsi": analysis.get("rsi", 0), "ema20": analysis.get("ema20", 0), "ema50": analysis.get("ema50", 0),
+                    "ema200": analysis.get("ema200", 0), "macd": analysis.get("macd", 0), "macd_signal": analysis.get("macd_signal", 0),
+                    "macd_histogram": analysis.get("macd_histogram", 0), "adx": analysis.get("adx", 0),
+                    "plus_di": analysis.get("plus_di", 0), "minus_di": analysis.get("minus_di", 0),
+                    "support": analysis.get("support", 0), "resistance": analysis.get("resistance", 0),
+                    "volume_ratio": analysis.get("volume_ratio", 0), "atr": analysis.get("atr", 0),
+                    "52_week_high": analysis.get("52_week_high", 0), "52_week_low": analysis.get("52_week_low", 0),
+                    "scan_time": 0, "data_source": "YAHOO FALLBACK",
+                }
+                cls._yahoo_cache[cache_key] = {"saved_at": time.time(), "result": result}
+                return result
         except Exception as error:
             if cls._is_yahoo_rate_limited(error):
                 cls._activate_yahoo_cooldown(error)
