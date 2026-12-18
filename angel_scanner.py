@@ -28,6 +28,9 @@ FALLBACK_INDICES = {
 class AngelScanner:
     """Memory-conscious X10 scanner: broker data first, safe market-data fallback second."""
 
+    _quote_rotation_lock = __import__("threading").Lock()
+    _quote_rotation_cursor = 0
+
     def __init__(self, batch_size=5, delay=0.05, max_workers=2):
         self.service = AngelOneService()
         self.instrument_manager = AngelInstrumentManager()
@@ -35,6 +38,9 @@ class AngelScanner:
         self.batch_size = max(1, int(batch_size))
         self.delay = max(0.0, float(delay))
         self.max_workers = max(1, int(max_workers))
+        import os
+        # Four 50-token quote batches per scan by default; rotate through all NSE equities.
+        self.quote_universe_size = max(50, min(1000, int(os.getenv("X10_ANGEL_QUOTE_UNIVERSE_SIZE", "200"))))
 
     @staticmethod
     def _opportunity_rank(item):
@@ -114,6 +120,27 @@ class AngelScanner:
             reasons.append("chase risk")
         return ", ".join(reasons[:4]) or "awaiting stronger validation"
 
+    @classmethod
+    def _select_quote_universe(cls, universe, limit):
+        """Select a rotating slice so discovery is not biased to the first master-file rows."""
+        ordered = sorted(
+            (item for item in universe if isinstance(item, dict) and item.get("token")),
+            key=lambda item: str(item.get("symbol", "")),
+        )
+        if not ordered:
+            return []
+        size = min(len(ordered), max(1, int(limit)))
+        with cls._quote_rotation_lock:
+            start = cls._quote_rotation_cursor % len(ordered)
+            cls._quote_rotation_cursor = (start + size) % len(ordered)
+            next_cursor = cls._quote_rotation_cursor
+        if start + size <= len(ordered):
+            selected = ordered[start:start + size]
+        else:
+            selected = ordered[start:] + ordered[:(start + size) % len(ordered)]
+        print(f"[X10 UNIVERSE] Selected {len(selected)} of {len(ordered)} NSE equities (start={start}, next={next_cursor}).")
+        return selected
+
     def analyze_stock(self, stock):
         symbol, token, name = stock.get("symbol"), stock.get("token"), stock.get("name", stock.get("symbol"))
         if not symbol or not token:
@@ -123,7 +150,7 @@ class AngelScanner:
         analysis = None
         x10 = None
         try:
-            dataframe = self.service.get_historical_dataframe(symbol, token, days=100, interval="ONE_DAY", exchange="NSE")
+            dataframe = self.service.get_historical_dataframe(symbol, token, days=400, interval="ONE_DAY", exchange="NSE")
             if dataframe is None or dataframe.empty:
                 return None
             analysis = TechnicalAnalyzer(dataframe).calculate()
@@ -313,7 +340,11 @@ class AngelScanner:
             return {"success": True, "message": "Instrument master unavailable; showing fallback market-data candidates.", "stocks": fallback_results, "top_opportunities": fallback_results[:5], "count": len(fallback_results), "scanned": len(fallback_results), "successful": len(fallback_results), "manual_count": 0, "time_seconds": round(time.time() - start, 2), "indices": self._get_index_snapshots() if include_indices else []}
 
         universe = self.instrument_manager.get_nse_equities()
-        quote_universe = universe[:200]
+        quote_universe = self._select_quote_universe(universe, self.quote_universe_size)
+        if not quote_universe:
+            print("[X10] NSE equity universe is empty; using market-data fallback.")
+            fallback_results = self._fallback_yfinance_scan(scan_limit)
+            return {"success": True, "message": "NSE equity universe unavailable; showing fallback market-data candidates.", "stocks": fallback_results, "top_opportunities": fallback_results[:5], "count": len(fallback_results), "scanned": len(fallback_results), "successful": len(fallback_results), "manual_count": 0, "time_seconds": round(time.time() - start, 2), "indices": self._get_index_snapshots() if include_indices else []}
         quote_result = self.service.get_quotes(quote_universe)
         candidates = []
         if quote_result.get("success"):
@@ -326,7 +357,7 @@ class AngelScanner:
                 q["symbol"] = q.get("symbol") or q.get("tradingsymbol", "")
                 candidates.append((volume, q))
         if not candidates:
-            print("[X10] Angel quote scan returned no candidates; using fallback market-data scan.")
+            print("[X10] Angel quote scan returned no candidates:", quote_result.get("message", "no valid quotes"), "Using fallback market-data scan.")
             fallback_results = self._fallback_yfinance_scan(scan_limit)
             return {"success": True, "message": "Angel quote scan returned no candidates; showing fallback market-data candidates.", "stocks": fallback_results, "top_opportunities": fallback_results[:5], "count": len(fallback_results), "scanned": len(fallback_results), "successful": len(fallback_results), "manual_count": 0, "time_seconds": round(time.time() - start, 2), "indices": self._get_index_snapshots() if include_indices else []}
 
