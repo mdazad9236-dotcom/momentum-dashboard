@@ -176,6 +176,7 @@ class AngelOneService:
         return {"success": True, "exchange": exchange, "tradingsymbol": tradingsymbol, "symboltoken": str(symboltoken), "ltp": fetched[0].get("ltp", 0), "data": fetched[0]}
 
     # Serialize and cache candle requests to avoid Angel One AB1021 rate limits.
+    _quote_lock = threading.RLock()
     _history_lock = threading.RLock()
     _history_cache = {}
     _history_cache_ttl = 900
