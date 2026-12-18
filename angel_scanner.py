@@ -3,6 +3,7 @@ import gc
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 import yfinance as yf
+import logging
 
 from x10_engine import X10Engine
 from angel_service import AngelOneService
@@ -254,10 +255,29 @@ class AngelScanner:
                     wait_left = max(1, int(cls._yahoo_cooldown_until - time.time()))
                     print(f"[YAHOO] Skipping {symbol}; provider cooldown has {wait_left}s remaining.")
                     return None
-                history = yf.Ticker(cache_key).history(period="1y", interval="1d", auto_adjust=False)
+                # yfinance sometimes logs HTTP 429/crumb failures and returns an
+                # empty DataFrame instead of raising an exception. Capture those logs
+                # so the shared Yahoo cooldown also activates in that case.
+                provider_logs = []
+                class _YahooLogCapture(logging.Handler):
+                    def emit(self, record):
+                        provider_logs.append(record.getMessage())
+                capture = _YahooLogCapture()
+                yahoo_loggers = [logging.getLogger("yfinance"), logging.getLogger("yfinance.base")]
+                for logger in yahoo_loggers:
+                    logger.addHandler(capture)
+                try:
+                    history = yf.Ticker(cache_key).history(period="1y", interval="1d", auto_adjust=False)
+                finally:
+                    for logger in yahoo_loggers:
+                        logger.removeHandler(capture)
+                blocked_log = next((message for message in provider_logs if cls._is_yahoo_rate_limited(message)), "")
+                if blocked_log:
+                    cls._activate_yahoo_cooldown(blocked_log)
+                    return None
                 if history is None or history.empty:
-                    # yfinance can suppress HTTP exceptions and return an empty frame.
-                    # Do not treat every empty response as a provider block.
+                    # An empty result without a rate-limit signal may mean no data,
+                    # an invalid symbol, or another provider-side response.
                     return None
                 analysis = TechnicalAnalyzer(history).calculate()
                 if not analysis:
