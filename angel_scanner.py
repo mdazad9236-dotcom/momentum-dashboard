@@ -41,6 +41,7 @@ class AngelScanner:
         import os
         # Four 50-token quote batches per scan by default; rotate through all NSE equities.
         self.quote_universe_size = max(50, min(1000, int(os.getenv("X10_ANGEL_QUOTE_UNIVERSE_SIZE", "200"))))
+        self.min_daily_volume = max(0, int(os.getenv("X10_MIN_DAILY_VOLUME", "10000")))
 
     @staticmethod
     def _opportunity_rank(item):
@@ -352,7 +353,9 @@ class AngelScanner:
                 price = float(q.get("ltp", 0) or 0)
                 if not (2 <= price <= 300):
                     continue
-                volume = float(q.get("tradeVolume", 0) or 0)
+                volume = float(q.get("tradeVolume", q.get("tradevolume", q.get("volume", 0))) or 0)
+                if volume < self.min_daily_volume:
+                    continue
                 q["name"] = q.get("name") or q.get("symbol", "")
                 q["symbol"] = q.get("symbol") or q.get("tradingsymbol", "")
                 candidates.append((volume, q))
