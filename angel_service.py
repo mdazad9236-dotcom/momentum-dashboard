@@ -112,33 +112,56 @@ class AngelOneService:
         return {"success": True, "service": self}
 
     def get_quotes(self, instruments):
-        """Fetch multiple quotes in bounded batches and preserve instrument metadata."""
+        """Fetch quotes in provider-sized batches and report partial/total failures accurately."""
         login_result = self.login()
         if not login_result.get("success"):
-            return {"success": False, "message": login_result.get("message", "Angel One login failed."), "quotes": []}
+            return {"success": False, "message": login_result.get("message", "Angel One login failed."), "quotes": [], "failed_batches": 0}
         if not instruments:
-            return {"success": True, "quotes": []}
+            return {"success": True, "message": "No instruments requested.", "quotes": [], "failed_batches": 0}
         grouped, lookup = {}, {}
         for item in instruments:
-            exchange = str(item.get("exchange", "NSE"))
-            token = str(item.get("token", ""))
+            if not isinstance(item, dict):
+                continue
+            exchange = str(item.get("exchange", "NSE")).upper().strip()
+            token = str(item.get("token", "")).strip()
             if token:
-                grouped.setdefault(exchange, []).append(token)
+                grouped.setdefault(exchange, [])
+                if token not in grouped[exchange]:
+                    grouped[exchange].append(token)
                 lookup[(exchange, token)] = item
+        if not grouped:
+            return {"success": False, "message": "No valid instrument tokens were supplied.", "quotes": [], "failed_batches": 0}
+        quotes, errors, total_batches = [], [], 0
         try:
-            quotes = []
-            for exchange, tokens in grouped.items():
-                for offset in range(0, len(tokens), 50):
-                    response = self.smart_api.getMarketData("FULL", {exchange: tokens[offset:offset + 50]})
-                    if not response or not response.get("status"):
-                        print(f"Market-data batch failed for {exchange}: {(response or {}).get('message', 'unknown error')}")
-                        continue
-                    for quote in (response.get("data") or {}).get("fetched") or []:
-                        token = str(quote.get("symbolToken", quote.get("symboltoken", "")))
-                        quotes.append({**lookup.get((exchange, token), {}), **quote, "token": token, "exchange": exchange})
-            return {"success": True, "quotes": quotes}
+            with AngelOneService._quote_lock:
+                for exchange, tokens in grouped.items():
+                    for offset in range(0, len(tokens), 50):
+                        total_batches += 1
+                        try:
+                            response = self.smart_api.getMarketData("FULL", {exchange: tokens[offset:offset + 50]})
+                            if not response or not response.get("status"):
+                                message = (response or {}).get("message", "Unknown market-data error.")
+                                errors.append(f"{exchange} batch {total_batches}: {message}")
+                                continue
+                            fetched = (response.get("data") or {}).get("fetched") or []
+                            for quote in fetched:
+                                token = str(quote.get("symbolToken", quote.get("symboltoken", "")))
+                                if token:
+                                    quotes.append({**lookup.get((exchange, token), {}), **quote, "token": token, "exchange": exchange})
+                        except Exception as error:
+                            errors.append(f"{exchange} batch {total_batches}: {error}")
+            if quotes:
+                message = ""
+                if errors:
+                    message = f"Partial quote response: {len(quotes)} quotes received; {len(errors)} batch(es) failed."
+                    print("[ANGEL QUOTES]", message, "|", " | ".join(errors[:3]))
+                return {"success": True, "message": message, "quotes": quotes, "requested": sum(len(tokens) for tokens in grouped.values()), "received": len(quotes), "failed_batches": len(errors)}
+            message = "Angel One returned no quotes."
+            if errors:
+                message += " " + " | ".join(errors[:3])
+            return {"success": False, "message": message, "quotes": [], "requested": sum(len(tokens) for tokens in grouped.values()), "received": 0, "failed_batches": len(errors) or total_batches}
         except Exception as error:
-            return {"success": False, "message": str(error), "quotes": []}
+            return {"success": False, "message": str(error), "quotes": [], "failed_batches": len(errors) + 1}
 
     def get_quote(self, symbol, token, exchange="NSE"):
         result = self.get_quotes([{"symbol": symbol, "token": token, "exchange": exchange}])
