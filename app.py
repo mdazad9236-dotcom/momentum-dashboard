@@ -61,14 +61,14 @@ def login_required(view):
 def clean_stock(stock):
     fields = [
         "symbol", "name", "token", "price", "technical_score", "x10_score", "base_x10_score",
-        "success_probability", "signal", "opportunity_rank", "ranking_reason",
+        "success_probability", "probability_status", "decision_status", "signal", "opportunity_rank", "ranking_reason",
         "early_momentum_score", "momentum_stage", "early_momentum_reasons", "validation",
         "why_buy", "why_not_buy", "entry", "entry_low", "entry_high", "stop_loss", "target",
         "target_1", "target_2", "risk", "reward", "risk_reward", "risk_reward_display",
         "risk_reward_value", "trailing_stop", "chase_price", "dont_chase", "setup_quality",
         "trend", "momentum", "rsi", "ema20", "ema50", "ema200", "macd", "macd_signal",
         "macd_histogram", "adx", "plus_di", "minus_di", "support", "resistance", "volume_ratio",
-        "atr", "52_week_high", "52_week_low", "scan_time"
+        "atr", "52_week_high", "52_week_low", "scan_time", "data_source"
     ]
     return {field: stock.get(field, 0) for field in fields}
 
