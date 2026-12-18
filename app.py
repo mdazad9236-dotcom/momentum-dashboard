@@ -33,9 +33,16 @@ APP_USER_ID = "Admin"
 APP_PASSWORD = "Admin"
 SCAN_REFRESH_SECONDS = max(60, int(os.getenv("X10_SCAN_REFRESH_SECONDS", "180")))
 _scan_lock = threading.Lock()
-_scan_state = {"result": None, "updated_at": 0.0, "refreshing": False, "last_error": None}
+_scan_state = {
+    "result": None, "updated_at": 0.0, "refreshing": False, "last_error": None,
+    "stage": "idle", "started_at": None, "attempts": 0, "last_success_at": None,
+}
 _index_lock = threading.Lock()
-_index_state = {"indices": [], "updated_at": 0.0, "refreshing": False, "last_error": None}
+_index_state = {
+    "indices": [], "updated_at": 0.0, "refreshing": False, "last_error": None,
+    "stage": "idle", "started_at": None,
+}
+# Keep provider requests serialized, but waiting scans must not silently disappear.
 _provider_refresh_lock = threading.Lock()
 
 def is_authenticated():
@@ -66,19 +73,24 @@ def clean_stock(stock):
     return {field: stock.get(field, 0) for field in fields}
 
 def _run_index_refresh():
-    # Serialize all provider work so index requests cannot overlap stock scans.
-    if not _provider_refresh_lock.acquire(blocking=False):
-        return False
-    with _index_lock:
-        if _index_state["refreshing"]:
-            _provider_refresh_lock.release()
-            return False
-        _index_state["refreshing"] = True
+    # The refresh flag is set by _ensure_index_refresh before this thread starts.
+    # Wait for the provider slot instead of dropping the refresh when a stock scan
+    # is using it. This prevents index activity from starving stock scanning.
+    acquired = False
     try:
+        with _index_lock:
+            _index_state["stage"] = "waiting_for_provider"
+        _provider_refresh_lock.acquire()
+        acquired = True
+        with _index_lock:
+            _index_state["stage"] = "connecting_to_angel_one"
+        print("[INDEX] Provider slot acquired; starting index refresh.")
         scanner = AngelScanner(batch_size=1, delay=1.1, max_workers=1)
         login = scanner.service.login()
         if not login.get("success"):
             raise RuntimeError(login.get("message", "Angel One login failed."))
+        with _index_lock:
+            _index_state["stage"] = "fetching_index_quotes"
         indices = scanner._get_index_snapshots()
         if not indices:
             raise RuntimeError("Angel One returned no index snapshots.")
@@ -86,27 +98,37 @@ def _run_index_refresh():
             _index_state["indices"] = indices
             _index_state["updated_at"] = time.time()
             _index_state["last_error"] = None
+            _index_state["stage"] = "completed"
         with _scan_lock:
             if _scan_state["result"] is not None:
                 _scan_state["result"] = dict(_scan_state["result"])
                 _scan_state["result"]["indices"] = indices
+        print(f"[INDEX] Refresh completed; {len(indices)} index snapshots published.")
         return True
     except Exception as error:
         print("BACKGROUND INDEX REFRESH ERROR:", error)
         with _index_lock:
             _index_state["last_error"] = str(error)
+            _index_state["stage"] = "error"
         return False
     finally:
+        if acquired:
+            _provider_refresh_lock.release()
         with _index_lock:
             _index_state["refreshing"] = False
-        _provider_refresh_lock.release()
 
 def _ensure_index_refresh(force=False):
+    should_start = False
     with _index_lock:
         age = time.time() - _index_state["updated_at"] if _index_state["updated_at"] else None
-        refreshing = _index_state["refreshing"]
         stale = age is None or age >= SCAN_REFRESH_SECONDS
-    if (force or stale) and not refreshing:
+        if (force or stale) and not _index_state["refreshing"]:
+            _index_state["refreshing"] = True
+            _index_state["started_at"] = time.time()
+            _index_state["stage"] = "queued"
+            should_start = True
+    if should_start:
+        print("[INDEX] Refresh queued.")
         threading.Thread(target=_run_index_refresh, name="x10-index-refresh", daemon=True).start()
 
 def _publish_scan_payload(result, started):
@@ -131,30 +153,43 @@ def _publish_scan_payload(result, started):
         _scan_state["result"] = payload
         _scan_state["updated_at"] = payload["updated_at"]
         _scan_state["last_error"] = None
+        _scan_state["stage"] = "completed"
+        _scan_state["last_success_at"] = payload["updated_at"]
     return payload
 
 def _run_market_scan():
-    # A scan owns the provider lock until every provider call has finished.
-    # No timeout wrapper is used here: abandoned futures previously kept running
-    # after the app marked a scan complete, allowing overlapping scans to pile up.
-    if not _provider_refresh_lock.acquire(blocking=False):
-        return False
-    with _scan_lock:
-        if _scan_state["refreshing"]:
-            _provider_refresh_lock.release()
-            return False
-        _scan_state["refreshing"] = True
+    # _ensure_scan_refresh marks the scan active before starting this worker.
+    # Wait for the shared provider slot rather than returning without scanning.
+    acquired = False
     started = time.time()
     try:
+        with _scan_lock:
+            _scan_state["stage"] = "waiting_for_provider"
+        print("[X10 SCAN] Queued; waiting for provider slot.")
+        _provider_refresh_lock.acquire()
+        acquired = True
+        with _scan_lock:
+            _scan_state["stage"] = "connecting_to_angel_one"
+        print("[X10 SCAN] Provider slot acquired; initializing scanner.")
         scanner = AngelScanner(batch_size=1, delay=1.1, max_workers=1)
+
+        with _scan_lock:
+            _scan_state["stage"] = "broker_scan"
+        print("[X10 SCAN] Starting Angel One market scan (limit=15).")
         result = scanner.scan_market(limit=15, include_indices=False)
         if result and result.get("success") and result.get("stocks"):
+            print(f"[X10 SCAN] Broker scan returned {len(result.get('stocks', []))} analysed stocks.")
             _publish_scan_payload(result, started)
             return True
 
-        # Rate-limited or empty broker scans fall back to bounded Yahoo candidates.
+        broker_message = (result or {}).get("message", "Broker returned no analysed stocks.")
+        print(f"[X10 SCAN] Broker scan empty/unavailable: {broker_message}")
+        with _scan_lock:
+            _scan_state["stage"] = "yahoo_fallback"
+        print("[X10 SCAN] Starting Yahoo Finance fallback scan.")
         fallback_results = scanner._fallback_yfinance_scan(15)
         if fallback_results:
+            print(f"[X10 SCAN] Yahoo fallback returned {len(fallback_results)} analysed stocks.")
             _publish_scan_payload({
                 "success": True,
                 "message": "Broker scan unavailable; showing X10 market-data candidates.",
@@ -164,23 +199,34 @@ def _run_market_scan():
                 "data_source": "YAHOO FALLBACK",
             }, started)
             return True
-        raise RuntimeError((result or {}).get("message", "No stocks returned by broker or fallback scan."))
+        raise RuntimeError(f"{broker_message} Yahoo Finance fallback returned no analysed stocks.")
     except Exception as error:
         print("BACKGROUND X10 SCANNER ERROR:", error)
         with _scan_lock:
             _scan_state["last_error"] = str(error)
+            _scan_state["stage"] = "error"
         return False
     finally:
+        if acquired:
+            _provider_refresh_lock.release()
         with _scan_lock:
             _scan_state["refreshing"] = False
-        _provider_refresh_lock.release()
+            if _scan_state["stage"] not in ("completed", "error"):
+                _scan_state["stage"] = "idle"
 
 def _ensure_scan_refresh(force=False):
+    should_start = False
     with _scan_lock:
         age = time.time() - _scan_state["updated_at"] if _scan_state["updated_at"] else None
-        refreshing = _scan_state["refreshing"]
         stale = age is None or age >= SCAN_REFRESH_SECONDS
-    if (force or stale) and not refreshing:
+        if (force or stale) and not _scan_state["refreshing"]:
+            _scan_state["refreshing"] = True
+            _scan_state["started_at"] = time.time()
+            _scan_state["attempts"] += 1
+            _scan_state["stage"] = "queued"
+            should_start = True
+    if should_start:
+        print(f"[X10 SCAN] Refresh attempt #{_scan_state['attempts']} queued.")
         threading.Thread(target=_run_market_scan, name="x10-market-scan", daemon=True).start()
 
 def _snapshot_response():
@@ -200,8 +246,22 @@ def _snapshot_response():
         payload["stale"] = payload["cache_age_seconds"] >= SCAN_REFRESH_SECONDS
         payload["index_updated_at"] = index_state["updated_at"]
         payload["index_last_error"] = index_state["last_error"]
+        payload["scan_stage"] = _scan_state["stage"]
+        payload["scan_started_at"] = _scan_state["started_at"]
+        payload["scan_attempts"] = _scan_state["attempts"]
+        payload["last_success_at"] = _scan_state["last_success_at"]
         return payload
-    return {"success": True, "message": "Market data is initializing in the background.", "count": 0, "scanned": 0, "successful": 0, "time_seconds": 0, "stocks": [], "top_opportunities": [], "indices": list(index_state["indices"]), "refreshing": refreshing or index_state["refreshing"], "cache_age_seconds": None, "stale": True, "last_error": last_error, "index_last_error": index_state["last_error"]}
+    return {
+        "success": True,
+        "message": "Market data is initializing in the background.",
+        "count": 0, "scanned": 0, "successful": 0, "time_seconds": 0,
+        "stocks": [], "top_opportunities": [], "indices": list(index_state["indices"]),
+        "refreshing": refreshing or index_state["refreshing"],
+        "cache_age_seconds": None, "stale": True, "last_error": last_error,
+        "index_last_error": index_state["last_error"],
+        "scan_stage": _scan_state["stage"], "scan_started_at": _scan_state["started_at"],
+        "scan_attempts": _scan_state["attempts"], "last_success_at": _scan_state["last_success_at"],
+    }
 
 def _background_refresh_loop():
     time.sleep(2)
