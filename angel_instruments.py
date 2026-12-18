@@ -175,8 +175,11 @@ class AngelInstrumentManager:
                 "exchange": "NSE",
                 "instrumenttype": str(item.get("instrumenttype", "")).strip(),
             })
+        # Stable ordering makes rotating quote batches deterministic across worker instances.
+        stocks.sort(key=lambda stock: stock["symbol"])
         self._stock_cache = stocks
         self._sync_shared()
+        print(f"[INSTRUMENT] NSE cash-equity universe ready: {len(stocks)} unique symbols.")
         return stocks
 
     def find_stock(self, symbol):
