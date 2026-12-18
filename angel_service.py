@@ -181,13 +181,18 @@ class AngelOneService:
     _history_cache_ttl = 900
     _history_next_request_at = 0.0
     _history_cooldown_until = 0.0
+    _history_min_interval = 1.6
+    _history_max_days = {"ONE_MINUTE": 30, "THREE_MINUTE": 60, "FIVE_MINUTE": 100, "TEN_MINUTE": 100, "FIFTEEN_MINUTE": 200, "THIRTY_MINUTE": 200, "ONE_HOUR": 400, "ONE_DAY": 2000}
 
     def get_historical_data(self, symbol, token, days=200, interval="ONE_DAY", exchange="NSE"):
         login_result = self.login()
         if not login_result.get("success"):
             return {"success": False, "message": login_result.get("message", "Angel One login failed."), "data": []}
 
-        cache_key = (str(exchange), str(token), str(interval), min(int(days), 120))
+        interval_key = str(interval).upper()
+        max_days = AngelOneService._history_max_days.get(interval_key, 120)
+        requested_days = max(1, min(int(days), max_days))
+        cache_key = (str(exchange), str(token), interval_key, requested_days)
         now = time.time()
         with AngelOneService._history_lock:
             cached = AngelOneService._history_cache.get(cache_key)
@@ -200,8 +205,11 @@ class AngelOneService:
             wait_for = AngelOneService._history_next_request_at - now
             if wait_for > 0:
                 time.sleep(wait_for)
-            requested_days = min(int(days), 120)
-            to_date = datetime.now()
+            try:
+                from zoneinfo import ZoneInfo
+                to_date = datetime.now(ZoneInfo("Asia/Kolkata"))
+            except Exception:
+                to_date = datetime.now()
             from_date = to_date - timedelta(days=requested_days)
             try:
                 response = self.smart_api.getCandleData({
@@ -209,7 +217,7 @@ class AngelOneService:
                     "fromdate": from_date.strftime("%Y-%m-%d %H:%M"),
                     "todate": to_date.strftime("%Y-%m-%d %H:%M")
                 })
-                AngelOneService._history_next_request_at = time.time() + 1.2
+                AngelOneService._history_next_request_at = time.time() + AngelOneService._history_min_interval
                 if not response or not response.get("status"):
                     message = (response or {}).get("message", "Historical data request failed.")
                     error_code = str((response or {}).get("errorcode", ""))
@@ -231,7 +239,7 @@ class AngelOneService:
                             AngelOneService._history_cache.pop(old_key, None)
                 return result
             except Exception as error:
-                AngelOneService._history_next_request_at = time.time() + 1.2
+                AngelOneService._history_next_request_at = time.time() + AngelOneService._history_min_interval
                 message = str(error)
                 if "AB1021" in message or "too many requests" in message.lower():
                     AngelOneService._history_cooldown_until = time.time() + 60
@@ -247,7 +255,9 @@ class AngelOneService:
             df["Datetime"] = pd.to_datetime(df["Datetime"])
             for column in ["Open", "High", "Low", "Close", "Volume"]:
                 df[column] = pd.to_numeric(df[column], errors="coerce")
-            return df.dropna(subset=["Open", "High", "Low", "Close"]).set_index("Datetime").sort_index()
+            df = df.dropna(subset=["Open", "High", "Low", "Close"])
+            df = df.set_index("Datetime").sort_index()
+            return df[~df.index.duplicated(keep="last")]
         except Exception as error:
             print("Historical dataframe error:", error)
             return None
