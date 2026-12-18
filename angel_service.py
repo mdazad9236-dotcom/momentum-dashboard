@@ -229,9 +229,6 @@ class AngelOneService:
             return {"success": False, "message": login_result.get("message", "Angel One login failed."), "data": []}
 
         interval_key = str(interval).upper()
-        if time.time() < AngelOneService._history_cooldown_until:
-            wait_left = max(1, int(AngelOneService._history_cooldown_until - time.time()))
-            return {"success": False, "message": f"Angel One historical API cooling down after provider restriction ({wait_left}s).", "data": []}
         max_days = AngelOneService._history_max_days.get(interval_key, 120)
         requested_days = max(1, min(int(days), max_days))
         cache_key = (str(exchange), str(token), interval_key, requested_days)
