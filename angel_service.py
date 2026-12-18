@@ -18,6 +18,28 @@ class AngelOneService:
     _shared_api = None
     _shared_logged_in = False
     _shared_client_code = None
+    _quote_cooldown_until = 0.0
+    _quote_cooldown_lock = threading.RLock()
+    _provider_block_seconds = 300
+    _rate_limit_cooldown_seconds = 90
+
+    @staticmethod
+    def _provider_block_duration(message, error_code=""):
+        text = str(message or "").lower()
+        code = str(error_code or "").upper()
+        if code == "AB1021" or "too many requests" in text or "429" in text or "rate limit" in text or "rate exceeded" in text:
+            return AngelOneService._rate_limit_cooldown_seconds
+        if "403" in text or "access denied" in text or "exceeding access rate" in text or "forbidden" in text:
+            return AngelOneService._provider_block_seconds
+        return 0
+
+    @classmethod
+    def _activate_quote_cooldown(cls, seconds, reason):
+        if seconds <= 0:
+            return
+        with cls._quote_cooldown_lock:
+            cls._quote_cooldown_until = max(cls._quote_cooldown_until, time.time() + seconds)
+        print(f"[ANGEL QUOTES] Provider cooldown activated for {seconds}s: {reason}")
 
     def __init__(self):
         self.api_key = os.getenv("ANGEL_API_KEY")
@@ -113,6 +135,9 @@ class AngelOneService:
 
     def get_quotes(self, instruments):
         """Fetch quotes in provider-sized batches and report partial/total failures accurately."""
+        if time.time() < AngelOneService._quote_cooldown_until:
+            wait_left = max(1, int(AngelOneService._quote_cooldown_until - time.time()))
+            return {"success": False, "message": f"Angel One quote API cooling down after provider restriction ({wait_left}s).", "quotes": [], "failed_batches": 0}
         login_result = self.login()
         if not login_result.get("success"):
             return {"success": False, "message": login_result.get("message", "Angel One login failed."), "quotes": [], "failed_batches": 0}
@@ -141,7 +166,13 @@ class AngelOneService:
                             response = self.smart_api.getMarketData("FULL", {exchange: tokens[offset:offset + 50]})
                             if not response or not response.get("status"):
                                 message = (response or {}).get("message", "Unknown market-data error.")
+                                error_code = (response or {}).get("errorcode", "")
+                                cooldown = AngelOneService._provider_block_duration(message, error_code)
+                                if cooldown:
+                                    AngelOneService._activate_quote_cooldown(cooldown, f"{message} ({error_code})")
                                 errors.append(f"{exchange} batch {total_batches}: {message}")
+                                if cooldown:
+                                    break
                                 continue
                             fetched = (response.get("data") or {}).get("fetched") or []
                             for quote in fetched:
@@ -149,7 +180,14 @@ class AngelOneService:
                                 if token:
                                     quotes.append({**lookup.get((exchange, token), {}), **quote, "token": token, "exchange": exchange})
                         except Exception as error:
+                            cooldown = AngelOneService._provider_block_duration(error)
+                            if cooldown:
+                                AngelOneService._activate_quote_cooldown(cooldown, error)
                             errors.append(f"{exchange} batch {total_batches}: {error}")
+                            if cooldown:
+                                break
+                    if time.time() < AngelOneService._quote_cooldown_until:
+                        break
             if quotes:
                 message = ""
                 if errors:
@@ -191,6 +229,9 @@ class AngelOneService:
             return {"success": False, "message": login_result.get("message", "Angel One login failed."), "data": []}
 
         interval_key = str(interval).upper()
+        if time.time() < AngelOneService._history_cooldown_until:
+            wait_left = max(1, int(AngelOneService._history_cooldown_until - time.time()))
+            return {"success": False, "message": f"Angel One historical API cooling down after provider restriction ({wait_left}s).", "data": []}
         max_days = AngelOneService._history_max_days.get(interval_key, 120)
         requested_days = max(1, min(int(days), max_days))
         cache_key = (str(exchange), str(token), interval_key, requested_days)
@@ -222,9 +263,10 @@ class AngelOneService:
                 if not response or not response.get("status"):
                     message = (response or {}).get("message", "Historical data request failed.")
                     error_code = str((response or {}).get("errorcode", ""))
-                    if error_code == "AB1021" or "too many requests" in str(message).lower():
-                        AngelOneService._history_cooldown_until = time.time() + 60
-                        print(f"[ANGEL HISTORY] Rate limit received for {symbol}; pausing candle requests for 60 seconds.")
+                    cooldown = AngelOneService._provider_block_duration(message, error_code)
+                    if cooldown:
+                        AngelOneService._history_cooldown_until = max(AngelOneService._history_cooldown_until, time.time() + cooldown)
+                        print(f"[ANGEL HISTORY] Provider restriction for {symbol}; pausing candle requests for {cooldown} seconds: {message}")
                     return {"success": False, "message": message, "data": [], "errorcode": error_code}
                 candles = response.get("data") or []
                 result = {
@@ -242,9 +284,10 @@ class AngelOneService:
             except Exception as error:
                 AngelOneService._history_next_request_at = time.time() + AngelOneService._history_min_interval
                 message = str(error)
-                if "AB1021" in message or "too many requests" in message.lower():
-                    AngelOneService._history_cooldown_until = time.time() + 60
-                    print(f"[ANGEL HISTORY] Rate limit received for {symbol}; pausing candle requests for 60 seconds.")
+                cooldown = AngelOneService._provider_block_duration(message)
+                if cooldown:
+                    AngelOneService._history_cooldown_until = max(AngelOneService._history_cooldown_until, time.time() + cooldown)
+                    print(f"[ANGEL HISTORY] Provider restriction for {symbol}; pausing candle requests for {cooldown} seconds: {message}")
                 return {"success": False, "message": f"Historical data request failed: {message}", "data": []}
 
     def get_historical_dataframe(self, symbol, token, days=100, interval="ONE_DAY", exchange="NSE"):
