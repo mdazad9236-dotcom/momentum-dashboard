@@ -30,6 +30,28 @@ class AngelScanner:
 
     _quote_rotation_lock = __import__("threading").Lock()
     _quote_rotation_cursor = 0
+    _yahoo_lock = __import__("threading").RLock()
+    _yahoo_cache = {}
+    _yahoo_cache_ttl = 900
+    _yahoo_cooldown_until = 0.0
+    _yahoo_cooldown_seconds = 300
+
+    @classmethod
+    def _yahoo_is_cooling_down(cls):
+        return time.time() < cls._yahoo_cooldown_until
+
+    @classmethod
+    def _activate_yahoo_cooldown(cls, reason):
+        cls._yahoo_cooldown_until = max(cls._yahoo_cooldown_until, time.time() + cls._yahoo_cooldown_seconds)
+        print(f"[YAHOO] Rate-limit/provider restriction detected; pausing requests for {cls._yahoo_cooldown_seconds}s: {reason}")
+
+    @staticmethod
+    def _is_yahoo_rate_limited(error):
+        message = str(error or "").lower()
+        return any(term in message for term in (
+            "429", "too many requests", "rate limit", "rate limited",
+            "crumb", "unauthorized", "forbidden", "http error 403",
+        ))
 
     def __init__(self, batch_size=5, delay=0.05, max_workers=2):
         self.service = AngelOneService()
@@ -219,11 +241,27 @@ class AngelScanner:
         gc.collect()
         return results
 
-    @staticmethod
-    def _yahoo_candidate(symbol):
-        try:
-            history = yf.Ticker(f"{symbol}.NS").history(period="1y", interval="1d", auto_adjust=False)
+    @classmethod
+    def _yahoo_candidate(cls, symbol):
+        cache_key = f"{symbol}.NS"
+        with cls._yahoo_lock:
+            cached = cls._yahoo_cache.get(cache_key)
+            if cached and time.time() - cached["saved_at"] < cls._yahoo_cache_ttl:
+                return dict(cached["result"])
+            if cls._yahoo_is_cooling_down():
+                wait_left = max(1, int(cls._yahoo_cooldown_until - time.time()))
+                print(f"[YAHOO] Skipping {symbol}; provider cooldown has {wait_left}s remaining.")
+                return None
+            try:
+                history = yf.Ticker(cache_key).history(period="1y", interval="1d", auto_adjust=False)
+            except Exception as error:
+                if cls._is_yahoo_rate_limited(error):
+                    cls._activate_yahoo_cooldown(error)
+                print(f"[YAHOO] {symbol} request failed: {error}")
+                return None
             if history is None or history.empty:
+                # yfinance can suppress HTTP exceptions and return an empty frame.
+                # Do not assume every empty response is a block; inspect its logs/errors separately.
                 return None
             analysis = TechnicalAnalyzer(history).calculate()
             if not analysis:
@@ -260,19 +298,25 @@ class AngelScanner:
                 "52_week_high": analysis.get("52_week_high", 0), "52_week_low": analysis.get("52_week_low", 0),
                 "scan_time": 0, "data_source": "YAHOO FALLBACK",
             }
+            cls._yahoo_cache[cache_key] = {"saved_at": time.time(), "result": result}
+            return result
         except Exception as error:
+            if cls._is_yahoo_rate_limited(error):
+                cls._activate_yahoo_cooldown(error)
             print(f"[FALLBACK] {symbol} ERROR: {error}")
             return None
 
     def _fallback_yfinance_scan(self, limit=15):
         symbols = FALLBACK_STOCKS[:max(1, int(limit))]
         results = []
-        with ThreadPoolExecutor(max_workers=min(2, len(symbols))) as executor:
-            futures = [executor.submit(self._yahoo_candidate, symbol) for symbol in symbols]
-            for future in as_completed(futures):
-                result = future.result()
-                if result:
-                    results.append(result)
+        # Yahoo requests are deliberately sequential: parallel fallback calls can
+        # amplify 429/crumb restrictions from a shared cloud IP.
+        for symbol in symbols:
+            if self._yahoo_is_cooling_down():
+                break
+            result = self._yahoo_candidate(symbol)
+            if result:
+                results.append(result)
         results = self._rank_results(results)
         return results[:max(1, int(limit))]
 
@@ -372,6 +416,11 @@ class AngelScanner:
             if self.delay:
                 time.sleep(self.delay)
         results = self._rank_results(results)
+        if not results:
+            print("[X10] Angel One quotes were received but historical analysis produced no stocks; trying Yahoo fallback.")
+            fallback_results = self._fallback_yfinance_scan(scan_limit)
+            if fallback_results:
+                return {"success": True, "message": "Angel One historical data unavailable; showing clearly labelled Yahoo fallback candidates.", "stocks": fallback_results, "top_opportunities": fallback_results[:5], "count": len(fallback_results), "scanned": len(selected), "successful": len(fallback_results), "manual_count": 0, "time_seconds": round(time.time() - start, 2), "indices": self._get_index_snapshots() if include_indices else []}
         top_results = results[:15]
 
         analyzed_symbols = {str(item.get("symbol", "")).upper() for item in results}
