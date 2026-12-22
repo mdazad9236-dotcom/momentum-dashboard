@@ -105,8 +105,21 @@ def _run_index_refresh():
             _index_state["stage"] = "completed"
         with _scan_lock:
             if _scan_state["result"] is not None:
-                _scan_state["result"] = dict(_scan_state["result"])
-                _scan_state["result"]["indices"] = indices
+                updated_result = dict(_scan_state["result"])
+                updated_result["indices"] = indices
+                refreshed_stocks = [dict(stock) for stock in updated_result.get("stocks", [])]
+                safety_engine = NoTradeEngine()
+                market_context = {"indices": indices}
+                for stock in refreshed_stocks:
+                    stock.update(safety_engine.evaluate(stock, market_context=market_context))
+                updated_result["stocks"] = refreshed_stocks
+                updated_result["top_opportunities"] = refreshed_stocks[:5]
+                updated_result["no_trade_summary"] = {
+                    "trade": sum(1 for stock in refreshed_stocks if stock.get("trade_decision") == "TRADE"),
+                    "wait": sum(1 for stock in refreshed_stocks if stock.get("trade_decision") == "WAIT"),
+                    "no_trade": sum(1 for stock in refreshed_stocks if stock.get("trade_decision") == "NO TRADE"),
+                }
+                _scan_state["result"] = updated_result
         print(f"[INDEX] Refresh completed; {len(indices)} index snapshots published.")
         return True
     except Exception as error:
