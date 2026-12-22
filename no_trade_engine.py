@@ -104,7 +104,7 @@ class NoTradeEngine:
         avg_turnover = _number(stock.get("average_traded_value"))
         if avg_turnover is None and average_volume is not None and price > 0:
             avg_turnover = average_volume * price
-        if avg_turnover is None:
+        if avg_turnover is None or avg_turnover <= 0:
             warnings.append("LIQUIDITY_DATA_UNAVAILABLE")
         else:
             checks["average_traded_value"] = round(avg_turnover, 2)
