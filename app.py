@@ -12,6 +12,7 @@ from angel_service import AngelOneService
 from stock_service import StockService
 from angel_scanner import AngelScanner
 from market_indices import INDEX_DEFINITIONS
+from no_trade_engine import NoTradeEngine
 
 app = Flask(__name__)
 app.secret_key = os.getenv("FLASK_SECRET_KEY", "x10-marketai-session-key-change-me")
@@ -68,9 +69,12 @@ def clean_stock(stock):
         "risk_reward_value", "trailing_stop", "chase_price", "dont_chase", "setup_quality",
         "trend", "momentum", "rsi", "ema20", "ema50", "ema200", "macd", "macd_signal",
         "macd_histogram", "adx", "plus_di", "minus_di", "support", "resistance", "volume_ratio",
-        "atr", "52_week_high", "52_week_low", "scan_time", "data_source"
+        "atr", "volume", "average_volume", "average_traded_value", "data_timestamp", "data_interval",
+        "quote_timestamp", "52_week_high", "52_week_low", "scan_time", "data_source",
+        "trade_decision", "trade_eligible", "no_trade_score", "no_trade_reasons",
+        "no_trade_warnings", "no_trade_checks", "no_trade_score_breakdown", "no_trade_next_action"
     ]
-    return {field: stock.get(field, 0) for field in fields}
+    return {field: stock.get(field, None if field in ("data_timestamp", "quote_timestamp") else 0) for field in fields}
 
 def _run_index_refresh():
     # The refresh flag is set by _ensure_index_refresh before this thread starts.
@@ -101,8 +105,21 @@ def _run_index_refresh():
             _index_state["stage"] = "completed"
         with _scan_lock:
             if _scan_state["result"] is not None:
-                _scan_state["result"] = dict(_scan_state["result"])
-                _scan_state["result"]["indices"] = indices
+                updated_result = dict(_scan_state["result"])
+                updated_result["indices"] = indices
+                refreshed_stocks = [dict(stock) for stock in updated_result.get("stocks", [])]
+                safety_engine = NoTradeEngine()
+                market_context = {"indices": indices}
+                for stock in refreshed_stocks:
+                    stock.update(safety_engine.evaluate(stock, market_context=market_context))
+                updated_result["stocks"] = refreshed_stocks
+                updated_result["top_opportunities"] = refreshed_stocks[:5]
+                updated_result["no_trade_summary"] = {
+                    "trade": sum(1 for stock in refreshed_stocks if stock.get("trade_decision") == "TRADE"),
+                    "wait": sum(1 for stock in refreshed_stocks if stock.get("trade_decision") == "WAIT"),
+                    "no_trade": sum(1 for stock in refreshed_stocks if stock.get("trade_decision") == "NO TRADE"),
+                }
+                _scan_state["result"] = updated_result
         print(f"[INDEX] Refresh completed; {len(indices)} index snapshots published.")
         return True
     except Exception as error:
@@ -135,6 +152,16 @@ def _publish_scan_payload(result, started):
     stocks = [clean_stock(stock) for stock in result.get("stocks", []) if isinstance(stock, dict)]
     with _index_lock:
         indices = list(_index_state["indices"])
+    # Keep the safety gate independent from X10 scoring and scanner ranking.
+    no_trade_engine = NoTradeEngine()
+    market_context = {"indices": indices}
+    for stock in stocks:
+        stock.update(no_trade_engine.evaluate(stock, market_context=market_context))
+    decision_counts = {
+        "trade": sum(1 for stock in stocks if stock.get("trade_decision") == "TRADE"),
+        "wait": sum(1 for stock in stocks if stock.get("trade_decision") == "WAIT"),
+        "no_trade": sum(1 for stock in stocks if stock.get("trade_decision") == "NO TRADE"),
+    }
     payload = {
         "success": True,
         "message": result.get("message", "Market scan completed."),
@@ -148,6 +175,7 @@ def _publish_scan_payload(result, started):
         "indices": indices,
         "updated_at": time.time(),
         "data_source": result.get("data_source", "MIXED"),
+        "no_trade_summary": decision_counts,
     }
     with _scan_lock:
         _scan_state["result"] = payload

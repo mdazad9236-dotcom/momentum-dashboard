@@ -4,6 +4,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 
 import yfinance as yf
 import logging
+from datetime import timezone
 
 from x10_engine import X10Engine
 from angel_service import AngelOneService
@@ -183,6 +184,11 @@ class AngelScanner:
             x10 = self.x10_engine.analyze({**analysis, "price": analysis.get("price", 0)})
             if not x10:
                 return None
+            try:
+                latest_bar = dataframe.index[-1]
+                analysis["data_timestamp"] = latest_bar.to_pydatetime().replace(tzinfo=timezone.utc).isoformat()
+            except Exception:
+                analysis["data_timestamp"] = str(dataframe.index[-1]) if len(dataframe.index) else None
             return self._format_result(symbol, token, name, analysis, x10, started, "ANGEL ONE")
         except Exception as error:
             print(f"[STOCK] {symbol} ERROR: {error}")
@@ -220,6 +226,9 @@ class AngelScanner:
             "plus_di": analysis.get("plus_di", 0), "minus_di": analysis.get("minus_di", 0),
             "support": analysis.get("support", 0), "resistance": analysis.get("resistance", 0),
             "volume_ratio": analysis.get("volume_ratio", 0), "atr": analysis.get("atr", 0),
+            "volume": analysis.get("volume", 0), "average_volume": analysis.get("average_volume", 0),
+            "average_traded_value": float(analysis.get("average_volume", 0) or 0) * float(analysis.get("price", 0) or 0),
+            "data_timestamp": analysis.get("data_timestamp"), "data_interval": "1d",
             "52_week_high": analysis.get("52_week_high", 0), "52_week_low": analysis.get("52_week_low", 0),
             "scan_time": round(time.time() - started, 2), "data_source": source,
         }
@@ -282,6 +291,11 @@ class AngelScanner:
                 analysis = TechnicalAnalyzer(history).calculate()
                 if not analysis:
                     return None
+                try:
+                    latest_bar = history.index[-1]
+                    analysis["data_timestamp"] = latest_bar.to_pydatetime().replace(tzinfo=timezone.utc).isoformat()
+                except Exception:
+                    analysis["data_timestamp"] = str(history.index[-1]) if len(history.index) else None
                 x10 = X10Engine().analyze({**analysis, "price": analysis.get("price", 0)})
                 if not x10:
                     return None
@@ -311,6 +325,9 @@ class AngelScanner:
                     "plus_di": analysis.get("plus_di", 0), "minus_di": analysis.get("minus_di", 0),
                     "support": analysis.get("support", 0), "resistance": analysis.get("resistance", 0),
                     "volume_ratio": analysis.get("volume_ratio", 0), "atr": analysis.get("atr", 0),
+                    "volume": analysis.get("volume", 0), "average_volume": analysis.get("average_volume", 0),
+                    "average_traded_value": float(analysis.get("average_volume", 0) or 0) * float(analysis.get("price", 0) or 0),
+                    "data_timestamp": analysis.get("data_timestamp"), "data_interval": "1d",
                     "52_week_high": analysis.get("52_week_high", 0), "52_week_low": analysis.get("52_week_low", 0),
                     "scan_time": 0, "data_source": "YAHOO FALLBACK",
                 }
