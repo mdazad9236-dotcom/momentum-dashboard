@@ -74,7 +74,7 @@ def clean_stock(stock):
         "trade_decision", "trade_eligible", "no_trade_score", "no_trade_reasons",
         "no_trade_warnings", "no_trade_checks", "no_trade_score_breakdown", "no_trade_next_action"
     ]
-    return {field: stock.get(field, 0) for field in fields}
+    return {field: stock.get(field, None if field in ("data_timestamp", "quote_timestamp") else 0) for field in fields}
 
 def _run_index_refresh():
     # The refresh flag is set by _ensure_index_refresh before this thread starts.
