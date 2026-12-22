@@ -161,7 +161,7 @@ class NoTradeEngine:
         )
         if conflict:
             hard_reasons.append("CONFLICTING_TREND_SIGNALS")
-        elif bearish_stack and below_long_term and macd_bearish:
+        elif (bearish_label and bearish_stack and macd_bearish) or (bearish_stack and below_long_term and macd_bearish):
             hard_reasons.append("BEARISH_TREND_STRUCTURE")
         elif bullish_label and not bearish_stack and not below_long_term:
             points["trend"] = 20
