@@ -160,7 +160,7 @@ def _publish_scan_payload(result, started):
         "manual_count": result.get("manual_count", 0),
         "time_seconds": result.get("time_seconds", round(time.time() - started, 2)),
         "stocks": stocks,
-        "top_opportunities": stocks[:5],
+        "top_opportunities": stocks[:10],
         "indices": indices,
         "updated_at": time.time(),
         "data_source": result.get("data_source", "MIXED"),
@@ -188,7 +188,7 @@ def _run_market_scan():
             with _scan_lock:
                 _scan_state["stage"] = "yahoo_fallback"
             scanner = AngelScanner(batch_size=1, delay=1.1, max_workers=1)
-            fallback_results = scanner._fallback_yfinance_scan(15)
+            fallback_results = scanner._fallback_yfinance_scan(10)
             if fallback_results:
                 _publish_scan_payload({
                     "success": True,
@@ -207,8 +207,8 @@ def _run_market_scan():
 
         with _scan_lock:
             _scan_state["stage"] = "broker_scan"
-        print("[X10 SCAN] Starting Angel One market scan (limit=15).")
-        result = scanner.scan_market(limit=15, include_indices=False)
+        print("[X10 SCAN] Starting Angel One market scan (limit=10).")
+        result = scanner.scan_market(limit=10, include_indices=False)
         if result and result.get("success") and result.get("stocks"):
             print(f"[X10 SCAN] Broker scan returned {len(result.get('stocks', []))} analysed stocks.")
             _publish_scan_payload(result, started)
@@ -219,7 +219,7 @@ def _run_market_scan():
         with _scan_lock:
             _scan_state["stage"] = "yahoo_fallback"
         print("[X10 SCAN] Starting Yahoo Finance fallback scan.")
-        fallback_results = scanner._fallback_yfinance_scan(15)
+        fallback_results = scanner._fallback_yfinance_scan(10)
         if fallback_results:
             print(f"[X10 SCAN] Yahoo fallback returned {len(fallback_results)} analysed stocks.")
             _publish_scan_payload({

@@ -63,7 +63,8 @@ class AngelScanner:
         self.max_workers = max(1, int(max_workers))
         import os
         # Four 50-token quote batches per scan by default; rotate through all NSE equities.
-        self.quote_universe_size = max(50, min(1000, int(os.getenv("X10_ANGEL_QUOTE_UNIVERSE_SIZE", "200"))))
+        # Fixed small rotating universe: 50 live quotes per scan.
+        self.quote_universe_size = 50
         self.min_daily_volume = max(0, int(os.getenv("X10_MIN_DAILY_VOLUME", "10000")))
 
     @staticmethod
@@ -105,12 +106,13 @@ class AngelScanner:
             rank -= 8
         return round(rank, 2)
 
-    def _rank_results(self, results):
+    @classmethod
+    def _rank_results(cls, results):
         """Attach a transparent decision rank and return best validated opportunities first."""
         ranked = []
         for item in results:
-            item["opportunity_rank"] = self._opportunity_rank(item)
-            item["ranking_reason"] = self._ranking_reason(item)
+            item["opportunity_rank"] = cls._opportunity_rank(item)
+            item["ranking_reason"] = cls._ranking_reason(item)
             ranked.append(item)
         ranked.sort(
             key=lambda item: (
@@ -122,6 +124,37 @@ class AngelScanner:
             reverse=True,
         )
         return ranked
+
+    @classmethod
+    def _qualified_shortlist(cls, results, limit=10):
+        """Keep only actionable, non-chased setups with a complete plan and at least 1:2 R:R."""
+        qualified = []
+        for item in results:
+            try:
+                rr = float(item.get("risk_reward_value", item.get("risk_reward", 0)) or 0)
+                entry = float(item.get("entry", 0) or 0)
+                entry_low = float(item.get("entry_low", 0) or 0)
+                entry_high = float(item.get("entry_high", 0) or 0)
+                stop = float(item.get("stop_loss", 0) or 0)
+                target = float(item.get("target_1", item.get("target", 0)) or 0)
+                score = float(item.get("x10_score", 0) or 0)
+            except (TypeError, ValueError):
+                continue
+            signal = str(item.get("signal", "")).upper()
+            trend = str(item.get("trend", "")).lower()
+            momentum = str(item.get("momentum", "")).lower()
+            valid_plan = 0 < stop < entry and 0 < entry_low <= entry <= entry_high and target > entry
+            if (
+                signal in ("BUY", "STRONG BUY")
+                and score >= 70
+                and rr >= 2.0
+                and valid_plan
+                and not bool(item.get("dont_chase", False))
+                and trend in ("bullish", "strong bullish")
+                and momentum == "positive"
+            ):
+                qualified.append(item)
+        return cls._rank_results(qualified)[:max(1, int(limit))]
 
     @staticmethod
     def _ranking_reason(item):
@@ -321,7 +354,7 @@ class AngelScanner:
             print(f"[FALLBACK] {symbol} ERROR: {error}")
             return None
 
-    def _fallback_yfinance_scan(self, limit=15):
+    def _fallback_yfinance_scan(self, limit=10):
         symbols = FALLBACK_STOCKS[:max(1, int(limit))]
         results = []
         # Yahoo requests are deliberately sequential: parallel fallback calls can
@@ -332,8 +365,7 @@ class AngelScanner:
             result = self._yahoo_candidate(symbol)
             if result:
                 results.append(result)
-        results = self._rank_results(results)
-        return results[:max(1, int(limit))]
+        return self._qualified_shortlist(results, limit)
 
     def _get_index_snapshots(self):
         definitions = [{"name": name, **definition} for name, definition in INDEX_DEFINITIONS.items()]
@@ -385,7 +417,7 @@ class AngelScanner:
     def scan_market(self, limit=30, include_indices=True):
         start = time.time()
         requested_limit = max(1, int(limit))
-        scan_limit = min(requested_limit, 15)
+        scan_limit = min(requested_limit, 10)
 
         login = self.service.login()
         if not login.get("success"):
@@ -436,7 +468,9 @@ class AngelScanner:
             fallback_results = self._fallback_yfinance_scan(scan_limit)
             if fallback_results:
                 return {"success": True, "message": "Angel One historical data unavailable; showing clearly labelled Yahoo fallback candidates.", "stocks": fallback_results, "top_opportunities": fallback_results[:5], "count": len(fallback_results), "scanned": len(selected), "successful": len(fallback_results), "manual_count": 0, "time_seconds": round(time.time() - start, 2), "indices": self._get_index_snapshots() if include_indices else []}
-        top_results = results[:15]
+        top_results = self._qualified_shortlist(results, 10)
+        if not top_results:
+            print("[X10] No stocks passed strict shortlist rules: score >=70, bullish trend, positive momentum, no chase and R:R >= 1:2.")
 
         analyzed_symbols = {str(item.get("symbol", "")).upper() for item in results}
         manual_stocks = []
