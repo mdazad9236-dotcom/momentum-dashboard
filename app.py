@@ -70,7 +70,7 @@ def clean_stock(stock):
         "risk_reward_value", "trailing_stop", "chase_price", "dont_chase", "setup_quality",
         "trend", "momentum", "rsi", "ema20", "ema50", "ema200", "macd", "macd_signal",
         "macd_histogram", "adx", "plus_di", "minus_di", "support", "resistance", "volume_ratio",
-        "atr", "52_week_high", "52_week_low", "scan_time", "data_source"
+        "atr", "52_week_high", "52_week_low", "scan_time", "data_source", "manual_only"
     ]
     return {field: stock.get(field, 0) for field in fields}
 
@@ -162,9 +162,18 @@ def _publish_scan_payload(result, started):
         "scanned": result.get("scanned", len(stocks)),
         "successful": result.get("successful", len(stocks)),
         "manual_count": result.get("manual_count", 0),
+        "watchlist_count": len(result.get("watchlist_stocks", [])),
         "time_seconds": result.get("time_seconds", round(time.time() - started, 2)),
         "stocks": stocks,
         "top_opportunities": stocks[:10],
+        "watchlist_stocks": [
+            clean_stock(stock) for stock in result.get("watchlist_stocks", [])
+            if isinstance(stock, dict)
+        ],
+        "manual_stocks": [
+            clean_stock(stock) for stock in result.get("manual_stocks", [])
+            if isinstance(stock, dict)
+        ],
         "indices": indices,
         "updated_at": time.time(),
         "data_source": result.get("data_source", "MIXED"),
@@ -216,7 +225,8 @@ def _run_market_scan():
         print("[X10 SCAN] Starting Angel One market scan (limit=10).")
         result = scanner.scan_market(limit=10, include_indices=False)
         if result and result.get("success") and (
-            result.get("stocks") or result.get("no_opportunity") is True
+            result.get("stocks") or result.get("watchlist_stocks")
+            or result.get("manual_stocks") or result.get("no_opportunity") is True
         ):
             if result.get("no_opportunity"):
                 print("[X10 SCAN] Market analysis completed; no stock passed the X10 opportunity filters.")
@@ -304,7 +314,7 @@ def _snapshot_response():
         "next_scan_in_seconds": max(0, int(SCAN_REFRESH_SECONDS - (time.time() - float(_scan_state.get("last_attempt_at", 0.0) or 0.0)))) if _scan_state.get("last_attempt_at") else 0,
         "count": 0, "scanned": 0, "successful": 0, "time_seconds": 0,
         "stocks": [], "top_opportunities": [], "indices": list(index_state["indices"]),
-        "refreshing": refreshing or index_state["refreshing"],
+        "refreshing": refreshing,
         "cache_age_seconds": None, "stale": True, "last_error": last_error,
         "index_last_error": index_state["last_error"],
         "scan_stage": _scan_state["stage"], "scan_started_at": _scan_state["started_at"],
@@ -317,7 +327,6 @@ def _background_refresh_loop():
     while True:
         try:
             _ensure_scan_refresh()
-            _ensure_index_refresh()
         except Exception as error:
             print("BACKGROUND REFRESH LOOP ERROR:", error)
         time.sleep(15)
@@ -471,14 +480,13 @@ def analyze_stock(symbol):
 @app.route("/api/scan")
 @login_required
 def scan():
-    _ensure_scan_refresh(); _ensure_index_refresh(); return jsonify(_snapshot_response())
+    _ensure_scan_refresh(); return jsonify(_snapshot_response())
 
 @app.route("/api/scan/refresh")
 @login_required
 def scan_refresh():
     # Manual refresh requests respect the same 30-minute provider schedule.
     _ensure_scan_refresh(force=False)
-    _ensure_index_refresh(force=False)
     snapshot = _snapshot_response()
     return jsonify({
         "success": True,

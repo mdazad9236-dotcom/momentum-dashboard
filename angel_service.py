@@ -127,6 +127,54 @@ class AngelOneService:
             AngelOneService._shared_logged_in = False
             return {"success": False, "message": f"Angel One login error: {last_error or 'login failed.'}"}
 
+    @staticmethod
+    def _is_session_expired(message, error_code=""):
+        text = str(message or "").lower()
+        code = str(error_code or "").upper()
+        return (
+            code in ("AB1010", "AB1004")
+            or any(term in text for term in (
+                "token expired", "invalid token", "session expired",
+                "jwt expired", "invalid session", "unauthorized",
+            ))
+        )
+
+    def _call_with_session_recovery(self, method_name, *args, **kwargs):
+        """Retry a provider call once after an explicit expired/invalid-session response."""
+        method = getattr(self.smart_api, method_name)
+        try:
+            response = method(*args, **kwargs)
+        except Exception as error:
+            if not self._is_session_expired(error):
+                raise
+            response = {"status": False, "message": str(error), "errorcode": ""}
+        if response and response.get("status"):
+            return response
+        message = (response or {}).get("message", "")
+        error_code = (response or {}).get("errorcode", "")
+        if not self._is_session_expired(message, error_code):
+            return response
+
+        with AngelOneService._session_lock:
+            if AngelOneService._shared_api is self.smart_api:
+                AngelOneService._shared_api = None
+                AngelOneService._shared_logged_in = False
+                AngelOneService._shared_client_code = None
+            self.smart_api = None
+            self.logged_in = False
+        login_result = self.login()
+        if not login_result.get("success"):
+            return {
+                "status": False,
+                "message": "Angel One session expired and re-login failed: "
+                           + login_result.get("message", "unknown login error"),
+                "errorcode": error_code,
+            }
+        try:
+            return getattr(self.smart_api, method_name)(*args, **kwargs)
+        except Exception as error:
+            return {"status": False, "message": str(error), "errorcode": ""}
+
     def get_market_data_service(self):
         login_result = self.login()
         if not login_result.get("success"):
@@ -163,7 +211,9 @@ class AngelOneService:
                     for offset in range(0, len(tokens), 50):
                         total_batches += 1
                         try:
-                            response = self.smart_api.getMarketData("FULL", {exchange: tokens[offset:offset + 50]})
+                            response = self._call_with_session_recovery(
+                                "getMarketData", "FULL", {exchange: tokens[offset:offset + 50]}
+                            )
                             if not response or not response.get("status"):
                                 message = (response or {}).get("message", "Unknown market-data error.")
                                 error_code = (response or {}).get("errorcode", "")
@@ -217,7 +267,7 @@ class AngelOneService:
     _quote_lock = threading.RLock()
     _history_lock = threading.RLock()
     _history_cache = {}
-    _history_cache_ttl = 900
+    _history_cache_ttl = 1800
     _history_next_request_at = 0.0
     _history_cooldown_until = 0.0
     _history_min_interval = 1.6
@@ -251,7 +301,7 @@ class AngelOneService:
                 to_date = datetime.now()
             from_date = to_date - timedelta(days=requested_days)
             try:
-                response = self.smart_api.getCandleData({
+                response = self._call_with_session_recovery("getCandleData", {
                     "exchange": exchange, "symboltoken": str(token), "interval": interval,
                     "fromdate": from_date.strftime("%Y-%m-%d %H:%M"),
                     "todate": to_date.strftime("%Y-%m-%d %H:%M")
