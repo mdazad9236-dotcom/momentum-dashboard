@@ -63,8 +63,8 @@ class AngelScanner:
         self.max_workers = max(1, int(max_workers))
         import os
         # Four 50-token quote batches per scan by default; rotate through all NSE equities.
-        # Quote a small rotating NSE slice; live quotes prequalify candidates.
-        self.quote_universe_size = max(50, min(1000, int(os.getenv("X10_ANGEL_QUOTE_UNIVERSE_SIZE", "50"))))
+        # Fixed small rotating universe: 50 live quotes per scan.
+        self.quote_universe_size = 50
         self.min_daily_volume = max(0, int(os.getenv("X10_MIN_DAILY_VOLUME", "10000")))
 
     @staticmethod
