@@ -70,7 +70,7 @@ def clean_stock(stock):
         "risk_reward_value", "trailing_stop", "chase_price", "dont_chase", "setup_quality",
         "trend", "momentum", "rsi", "ema20", "ema50", "ema200", "macd", "macd_signal",
         "macd_histogram", "adx", "plus_di", "minus_di", "support", "resistance", "volume_ratio",
-        "atr", "52_week_high", "52_week_low", "scan_time", "data_source"
+        "atr", "52_week_high", "52_week_low", "scan_time", "data_source", "manual_only"
     ]
     return {field: stock.get(field, 0) for field in fields}
 
@@ -162,6 +162,7 @@ def _publish_scan_payload(result, started):
         "scanned": result.get("scanned", len(stocks)),
         "successful": result.get("successful", len(stocks)),
         "manual_count": result.get("manual_count", 0),
+        "watchlist_count": len(result.get("watchlist_stocks", [])),
         "time_seconds": result.get("time_seconds", round(time.time() - started, 2)),
         "stocks": stocks,
         "top_opportunities": stocks[:10],
