@@ -314,7 +314,7 @@ def _snapshot_response():
         "next_scan_in_seconds": max(0, int(SCAN_REFRESH_SECONDS - (time.time() - float(_scan_state.get("last_attempt_at", 0.0) or 0.0)))) if _scan_state.get("last_attempt_at") else 0,
         "count": 0, "scanned": 0, "successful": 0, "time_seconds": 0,
         "stocks": [], "top_opportunities": [], "indices": list(index_state["indices"]),
-        "refreshing": refreshing or index_state["refreshing"],
+        "refreshing": refreshing,
         "cache_age_seconds": None, "stale": True, "last_error": last_error,
         "index_last_error": index_state["last_error"],
         "scan_stage": _scan_state["stage"], "scan_started_at": _scan_state["started_at"],
@@ -327,7 +327,6 @@ def _background_refresh_loop():
     while True:
         try:
             _ensure_scan_refresh()
-            _ensure_index_refresh()
         except Exception as error:
             print("BACKGROUND REFRESH LOOP ERROR:", error)
         time.sleep(15)
@@ -481,14 +480,13 @@ def analyze_stock(symbol):
 @app.route("/api/scan")
 @login_required
 def scan():
-    _ensure_scan_refresh(); _ensure_index_refresh(); return jsonify(_snapshot_response())
+    _ensure_scan_refresh(); return jsonify(_snapshot_response())
 
 @app.route("/api/scan/refresh")
 @login_required
 def scan_refresh():
     # Manual refresh requests respect the same 30-minute provider schedule.
     _ensure_scan_refresh(force=False)
-    _ensure_index_refresh(force=False)
     snapshot = _snapshot_response()
     return jsonify({
         "success": True,
