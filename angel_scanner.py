@@ -106,12 +106,13 @@ class AngelScanner:
             rank -= 8
         return round(rank, 2)
 
-    def _rank_results(self, results):
+    @classmethod
+    def _rank_results(cls, results):
         """Attach a transparent decision rank and return best validated opportunities first."""
         ranked = []
         for item in results:
-            item["opportunity_rank"] = self._opportunity_rank(item)
-            item["ranking_reason"] = self._ranking_reason(item)
+            item["opportunity_rank"] = cls._opportunity_rank(item)
+            item["ranking_reason"] = cls._ranking_reason(item)
             ranked.append(item)
         ranked.sort(
             key=lambda item: (
@@ -124,8 +125,8 @@ class AngelScanner:
         )
         return ranked
 
-    @staticmethod
-    def _qualified_shortlist(results, limit=10):
+    @classmethod
+    def _qualified_shortlist(cls, results, limit=10):
         """Keep only actionable, non-chased setups with a complete plan and at least 1:2 R:R."""
         qualified = []
         for item in results:
@@ -153,7 +154,7 @@ class AngelScanner:
                 and momentum == "positive"
             ):
                 qualified.append(item)
-        return AngelScanner._rank_results(qualified)[:max(1, int(limit))]
+        return cls._rank_results(qualified)[:max(1, int(limit))]
 
     @staticmethod
     def _ranking_reason(item):
