@@ -165,6 +165,14 @@ def _publish_scan_payload(result, started):
         "time_seconds": result.get("time_seconds", round(time.time() - started, 2)),
         "stocks": stocks,
         "top_opportunities": stocks[:10],
+        "watchlist_stocks": [
+            clean_stock(stock) for stock in result.get("watchlist_stocks", [])
+            if isinstance(stock, dict)
+        ],
+        "manual_stocks": [
+            clean_stock(stock) for stock in result.get("manual_stocks", [])
+            if isinstance(stock, dict)
+        ],
         "indices": indices,
         "updated_at": time.time(),
         "data_source": result.get("data_source", "MIXED"),
@@ -216,7 +224,8 @@ def _run_market_scan():
         print("[X10 SCAN] Starting Angel One market scan (limit=10).")
         result = scanner.scan_market(limit=10, include_indices=False)
         if result and result.get("success") and (
-            result.get("stocks") or result.get("no_opportunity") is True
+            result.get("stocks") or result.get("watchlist_stocks")
+            or result.get("manual_stocks") or result.get("no_opportunity") is True
         ):
             if result.get("no_opportunity"):
                 print("[X10 SCAN] Market analysis completed; no stock passed the X10 opportunity filters.")
