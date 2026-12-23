@@ -33,7 +33,7 @@ class AngelScanner:
     _quote_rotation_cursor = 0
     _yahoo_lock = __import__("threading").RLock()
     _yahoo_cache = {}
-    _yahoo_cache_ttl = 900
+    _yahoo_cache_ttl = 1800
     _yahoo_cooldown_until = 0.0
     _yahoo_cooldown_seconds = 300
 
