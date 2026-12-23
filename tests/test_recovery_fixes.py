@@ -37,13 +37,15 @@ class RecoveryFixTests(unittest.TestCase):
 
     def test_ai_endpoint_reports_missing_configuration(self):
         app = self.make_app()
+        client = app.test_client()
+        with client.session_transaction() as session:
+            session["authenticated"] = True
         with patch.dict(os.environ, {}, clear=True):
-            response = app.test_client().post(
-                "/api/ai-assistant",
-                json={"message": "Analyse the market"},
-                headers={"Cookie": ""},
+            response = client.post(
+                "/api/ai-assistant", json={"message": "Analyse the market"}
             )
-        self.assertEqual(response.status_code, 401)
+        self.assertEqual(response.status_code, 503)
+        self.assertIn("AZAD_AI_MODEL", response.get_json()["message"])
 
     def test_ai_endpoint_returns_provider_answer(self):
         app = self.make_app()
