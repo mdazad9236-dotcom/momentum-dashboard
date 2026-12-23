@@ -469,6 +469,11 @@ class AngelScanner:
             if fallback_results:
                 return {"success": True, "message": "Angel One historical data unavailable; showing clearly labelled Yahoo fallback candidates.", "stocks": fallback_results, "top_opportunities": fallback_results[:5], "count": len(fallback_results), "scanned": len(selected), "successful": len(fallback_results), "manual_count": 0, "time_seconds": round(time.time() - start, 2), "indices": self._get_index_snapshots() if include_indices else []}
         top_results = self._qualified_shortlist(results, 10)
+        actionable_symbols = {str(item.get("symbol", "")).upper() for item in top_results}
+        watchlist_stocks = [
+            item for item in results
+            if str(item.get("symbol", "")).upper() not in actionable_symbols
+        ][:50]
         no_opportunity = bool(results) and not bool(top_results)
         if no_opportunity:
             print("[X10] Analysis completed, but no stocks passed strict shortlist rules: score >=70, bullish trend, positive momentum, no chase and R:R >= 1:2.")
@@ -495,6 +500,7 @@ class AngelScanner:
                 if no_opportunity else "X10 market scan completed."
             ),
             "manual_count": len(manual_stocks), "time_seconds": elapsed,
-            "stocks": top_results, "manual_stocks": manual_stocks,
+            "stocks": top_results, "watchlist_stocks": watchlist_stocks,
+            "manual_stocks": manual_stocks,
             "top_opportunities": top_results, "indices": indices
         }
