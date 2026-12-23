@@ -42,8 +42,10 @@ _index_state = {
     "indices": [], "updated_at": 0.0, "refreshing": False, "last_error": None,
     "stage": "idle", "started_at": None,
 }
-# Keep provider requests serialized, but waiting scans must not silently disappear.
+# Serialize Angel One calls, but give stock scans priority over optional index refreshes.
 _provider_refresh_lock = threading.Lock()
+_scan_priority_event = threading.Event()
+_PROVIDER_SCAN_WAIT_SECONDS = max(10, int(os.getenv("X10_PROVIDER_SCAN_WAIT_SECONDS", "25")))
 
 def is_authenticated():
     return session.get("authenticated") is True
@@ -78,10 +80,24 @@ def _run_index_refresh():
     # is using it. This prevents index activity from starving stock scanning.
     acquired = False
     try:
+        if _scan_priority_event.is_set():
+            with _index_lock:
+                _index_state["stage"] = "deferred_for_stock_scan"
+            print("[INDEX] Deferred because an X10 stock scan has priority.")
+            return False
         with _index_lock:
             _index_state["stage"] = "waiting_for_provider"
-        _provider_refresh_lock.acquire()
-        acquired = True
+        acquired = _provider_refresh_lock.acquire(timeout=5)
+        if not acquired:
+            with _index_lock:
+                _index_state["stage"] = "deferred_for_stock_scan"
+            print("[INDEX] Provider slot busy; index refresh deferred.")
+            return False
+        if _scan_priority_event.is_set():
+            with _index_lock:
+                _index_state["stage"] = "deferred_for_stock_scan"
+            print("[INDEX] Stock scan became active; releasing provider slot.")
+            return False
         with _index_lock:
             _index_state["stage"] = "connecting_to_angel_one"
         print("[INDEX] Provider slot acquired; starting index refresh.")
@@ -122,7 +138,7 @@ def _ensure_index_refresh(force=False):
     with _index_lock:
         age = time.time() - _index_state["updated_at"] if _index_state["updated_at"] else None
         stale = age is None or age >= SCAN_REFRESH_SECONDS
-        if (force or stale) and not _index_state["refreshing"]:
+        if (force or stale) and not _index_state["refreshing"] and not _scan_priority_event.is_set():
             _index_state["refreshing"] = True
             _index_state["started_at"] = time.time()
             _index_state["stage"] = "queued"
@@ -166,8 +182,24 @@ def _run_market_scan():
         with _scan_lock:
             _scan_state["stage"] = "waiting_for_provider"
         print("[X10 SCAN] Queued; waiting for provider slot.")
-        _provider_refresh_lock.acquire()
-        acquired = True
+        acquired = _provider_refresh_lock.acquire(timeout=_PROVIDER_SCAN_WAIT_SECONDS)
+        if not acquired:
+            print("[X10 SCAN] Angel One provider slot timed out; trying independent Yahoo fallback.")
+            with _scan_lock:
+                _scan_state["stage"] = "yahoo_fallback"
+            scanner = AngelScanner(batch_size=1, delay=1.1, max_workers=1)
+            fallback_results = scanner._fallback_yfinance_scan(15)
+            if fallback_results:
+                _publish_scan_payload({
+                    "success": True,
+                    "message": "Angel One provider slot unavailable; showing clearly labelled Yahoo fallback candidates.",
+                    "stocks": fallback_results,
+                    "scanned": len(fallback_results),
+                    "successful": len(fallback_results),
+                    "data_source": "YAHOO FALLBACK",
+                }, started)
+                return True
+            raise RuntimeError("Angel One provider slot timed out and Yahoo fallback returned no analysed stocks.")
         with _scan_lock:
             _scan_state["stage"] = "connecting_to_angel_one"
         print("[X10 SCAN] Provider slot acquired; initializing scanner.")
@@ -213,6 +245,7 @@ def _run_market_scan():
             _scan_state["refreshing"] = False
             if _scan_state["stage"] not in ("completed", "error"):
                 _scan_state["stage"] = "idle"
+        _scan_priority_event.clear()
 
 def _ensure_scan_refresh(force=False):
     should_start = False
@@ -224,6 +257,7 @@ def _ensure_scan_refresh(force=False):
             _scan_state["started_at"] = time.time()
             _scan_state["attempts"] += 1
             _scan_state["stage"] = "queued"
+            _scan_priority_event.set()
             should_start = True
     if should_start:
         print(f"[X10 SCAN] Refresh attempt #{_scan_state['attempts']} queued.")
@@ -267,8 +301,8 @@ def _background_refresh_loop():
     time.sleep(2)
     while True:
         try:
-            _ensure_index_refresh()
             _ensure_scan_refresh()
+            _ensure_index_refresh()
         except Exception as error:
             print("BACKGROUND REFRESH LOOP ERROR:", error)
         time.sleep(15)
@@ -422,12 +456,12 @@ def analyze_stock(symbol):
 @app.route("/api/scan")
 @login_required
 def scan():
-    _ensure_index_refresh(); _ensure_scan_refresh(); return jsonify(_snapshot_response())
+    _ensure_scan_refresh(); _ensure_index_refresh(); return jsonify(_snapshot_response())
 
 @app.route("/api/scan/refresh")
 @login_required
 def scan_refresh():
-    _ensure_index_refresh(force=True); _ensure_scan_refresh(force=True)
+    _ensure_scan_refresh(force=True); _ensure_index_refresh(force=True)
     return jsonify({"success": True, "message": "X10 scan and index refresh started in background.", "refreshing": True})
 
 @app.route("/api/indices")
@@ -482,3 +516,8 @@ def instrument_endpoint(symbol):
         if not stock: return jsonify({"success": False, "message": "Stock not found."}), 404
         return jsonify({"success": True, "stock": stock})
     except Exception as error: return jsonify({"success": False, "message": str(error)}), 404
+
+
+# Register the conversational AZAD AI PLUS endpoint after the market snapshot helpers exist.
+from azad_ai import register_azad_ai_routes
+register_azad_ai_routes(app, _snapshot_response)
