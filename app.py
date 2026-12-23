@@ -31,16 +31,16 @@ instrument_manager = AngelInstrumentManager()
 
 APP_USER_ID = "Admin"
 APP_PASSWORD = "Admin"
-SCAN_REFRESH_SECONDS = max(60, int(os.getenv("X10_SCAN_REFRESH_SECONDS", "180")))
+SCAN_REFRESH_SECONDS = max(1800, int(os.getenv("X10_SCAN_REFRESH_SECONDS", "1800")))
 _scan_lock = threading.Lock()
 _scan_state = {
     "result": None, "updated_at": 0.0, "refreshing": False, "last_error": None,
-    "stage": "idle", "started_at": None, "attempts": 0, "last_success_at": None,
+    "stage": "idle", "started_at": None, "attempts": 0, "last_success_at": None, "last_attempt_at": 0.0,
 }
 _index_lock = threading.Lock()
 _index_state = {
     "indices": [], "updated_at": 0.0, "refreshing": False, "last_error": None,
-    "stage": "idle", "started_at": None,
+    "stage": "idle", "started_at": None, "last_attempt_at": 0.0,
 }
 # Serialize Angel One calls, but give stock scans priority over optional index refreshes.
 _provider_refresh_lock = threading.Lock()
@@ -137,10 +137,14 @@ def _ensure_index_refresh(force=False):
     should_start = False
     with _index_lock:
         age = time.time() - _index_state["updated_at"] if _index_state["updated_at"] else None
-        stale = age is None or age >= SCAN_REFRESH_SECONDS
-        if (force or stale) and not _index_state["refreshing"] and not _scan_priority_event.is_set():
+        last_attempt_at = float(_index_state.get("last_attempt_at", 0.0) or 0.0)
+        last_success_at = float(_index_state.get("updated_at", 0.0) or 0.0)
+        cooldown_anchor = max(last_attempt_at, last_success_at)
+        stale = cooldown_anchor <= 0 or (time.time() - cooldown_anchor) >= SCAN_REFRESH_SECONDS
+        if stale and not _index_state["refreshing"] and not _scan_priority_event.is_set():
             _index_state["refreshing"] = True
             _index_state["started_at"] = time.time()
+            _index_state["last_attempt_at"] = _index_state["started_at"]
             _index_state["stage"] = "queued"
             should_start = True
     if should_start:
@@ -164,6 +168,8 @@ def _publish_scan_payload(result, started):
         "indices": indices,
         "updated_at": time.time(),
         "data_source": result.get("data_source", "MIXED"),
+        "no_opportunity": bool(result.get("no_opportunity", False)),
+        "analysis_count": int(result.get("analysis_count", result.get("successful", len(stocks))) or 0),
     }
     with _scan_lock:
         _scan_state["result"] = payload
@@ -209,29 +215,19 @@ def _run_market_scan():
             _scan_state["stage"] = "broker_scan"
         print("[X10 SCAN] Starting Angel One market scan (limit=10).")
         result = scanner.scan_market(limit=10, include_indices=False)
-        if result and result.get("success") and result.get("stocks"):
-            print(f"[X10 SCAN] Broker scan returned {len(result.get('stocks', []))} analysed stocks.")
+        if result and result.get("success") and (
+            result.get("stocks") or result.get("no_opportunity") is True
+        ):
+            if result.get("no_opportunity"):
+                print("[X10 SCAN] Market analysis completed; no stock passed the X10 opportunity filters.")
+            else:
+                print(f"[X10 SCAN] Published {len(result.get('stocks', []))} qualified opportunities.")
             _publish_scan_payload(result, started)
             return True
 
-        broker_message = (result or {}).get("message", "Broker returned no analysed stocks.")
-        print(f"[X10 SCAN] Broker scan empty/unavailable: {broker_message}")
-        with _scan_lock:
-            _scan_state["stage"] = "yahoo_fallback"
-        print("[X10 SCAN] Starting Yahoo Finance fallback scan.")
-        fallback_results = scanner._fallback_yfinance_scan(10)
-        if fallback_results:
-            print(f"[X10 SCAN] Yahoo fallback returned {len(fallback_results)} analysed stocks.")
-            _publish_scan_payload({
-                "success": True,
-                "message": "Broker scan unavailable; showing X10 market-data candidates.",
-                "stocks": fallback_results,
-                "scanned": len(fallback_results),
-                "successful": len(fallback_results),
-                "data_source": "YAHOO FALLBACK",
-            }, started)
-            return True
-        raise RuntimeError(f"{broker_message} Yahoo Finance fallback returned no analysed stocks.")
+        broker_message = (result or {}).get("message", "No usable market-history data was returned.")
+        print(f"[X10 SCAN] Provider scan unavailable: {broker_message}")
+        raise RuntimeError(broker_message)
     except Exception as error:
         print("BACKGROUND X10 SCANNER ERROR:", error)
         with _scan_lock:
@@ -251,10 +247,15 @@ def _ensure_scan_refresh(force=False):
     should_start = False
     with _scan_lock:
         age = time.time() - _scan_state["updated_at"] if _scan_state["updated_at"] else None
-        stale = age is None or age >= SCAN_REFRESH_SECONDS
-        if (force or stale) and not _scan_state["refreshing"]:
+        last_attempt_at = float(_scan_state.get("last_attempt_at", 0.0) or 0.0)
+        last_success_at = float(_scan_state.get("updated_at", 0.0) or 0.0)
+        # A failed attempt is also a cooldown anchor; never retry providers every 15 seconds.
+        cooldown_anchor = max(last_attempt_at, last_success_at)
+        stale = cooldown_anchor <= 0 or (time.time() - cooldown_anchor) >= SCAN_REFRESH_SECONDS
+        if stale and not _scan_state["refreshing"]:
             _scan_state["refreshing"] = True
             _scan_state["started_at"] = time.time()
+            _scan_state["last_attempt_at"] = _scan_state["started_at"]
             _scan_state["attempts"] += 1
             _scan_state["stage"] = "queued"
             _scan_priority_event.set()
@@ -284,10 +285,23 @@ def _snapshot_response():
         payload["scan_started_at"] = _scan_state["started_at"]
         payload["scan_attempts"] = _scan_state["attempts"]
         payload["last_success_at"] = _scan_state["last_success_at"]
+        payload["last_error"] = last_error
+        payload["no_opportunity"] = bool(payload.get("no_opportunity", False))
+        payload["status"] = "NO_OPPORTUNITY" if payload["no_opportunity"] else ("STALE_CACHE" if payload["stale"] else "OK")
+        payload["refresh_interval_seconds"] = SCAN_REFRESH_SECONDS
+        payload["next_scan_in_seconds"] = max(0, int(SCAN_REFRESH_SECONDS - (time.time() - max(
+            float(_scan_state.get("last_attempt_at", 0.0) or 0.0),
+            float(_scan_state.get("updated_at", 0.0) or 0.0)
+        ))))
         return payload
     return {
         "success": True,
-        "message": "Market data is initializing in the background.",
+        "message": ("Market data could not be refreshed. Waiting for the next provider-safe scan window."
+                    if last_error else "Market scan is waiting for its first scheduled run."),
+        "status": "DATA_UNAVAILABLE" if last_error else "INITIALIZING",
+        "no_opportunity": False,
+        "refresh_interval_seconds": SCAN_REFRESH_SECONDS,
+        "next_scan_in_seconds": max(0, int(SCAN_REFRESH_SECONDS - (time.time() - float(_scan_state.get("last_attempt_at", 0.0) or 0.0)))) if _scan_state.get("last_attempt_at") else 0,
         "count": 0, "scanned": 0, "successful": 0, "time_seconds": 0,
         "stocks": [], "top_opportunities": [], "indices": list(index_state["indices"]),
         "refreshing": refreshing or index_state["refreshing"],
@@ -295,6 +309,7 @@ def _snapshot_response():
         "index_last_error": index_state["last_error"],
         "scan_stage": _scan_state["stage"], "scan_started_at": _scan_state["started_at"],
         "scan_attempts": _scan_state["attempts"], "last_success_at": _scan_state["last_success_at"],
+        "last_attempt_at": _scan_state.get("last_attempt_at", 0.0),
     }
 
 def _background_refresh_loop():
@@ -461,8 +476,18 @@ def scan():
 @app.route("/api/scan/refresh")
 @login_required
 def scan_refresh():
-    _ensure_scan_refresh(force=True); _ensure_index_refresh(force=True)
-    return jsonify({"success": True, "message": "X10 scan and index refresh started in background.", "refreshing": True})
+    # Manual refresh requests respect the same 30-minute provider schedule.
+    _ensure_scan_refresh(force=False)
+    _ensure_index_refresh(force=False)
+    snapshot = _snapshot_response()
+    return jsonify({
+        "success": True,
+        "message": "Refresh is subject to the 30-minute provider schedule; cached data is retained between scans.",
+        "refreshing": bool(snapshot.get("refreshing")),
+        "cache_age_seconds": snapshot.get("cache_age_seconds"),
+        "refresh_interval_seconds": SCAN_REFRESH_SECONDS,
+        "last_error": snapshot.get("last_error"),
+    })
 
 @app.route("/api/indices")
 @login_required
