@@ -243,7 +243,6 @@ class AngelScanner:
         return results
 
     @classmethod
-    @classmethod
     def _yahoo_candidate(cls, symbol):
         cache_key = f"{symbol}.NS"
         try:
