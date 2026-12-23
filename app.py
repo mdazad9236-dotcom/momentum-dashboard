@@ -40,7 +40,7 @@ _scan_state = {
 _index_lock = threading.Lock()
 _index_state = {
     "indices": [], "updated_at": 0.0, "refreshing": False, "last_error": None,
-    "stage": "idle", "started_at": None,
+    "stage": "idle", "started_at": None, "last_attempt_at": 0.0,
 }
 # Serialize Angel One calls, but give stock scans priority over optional index refreshes.
 _provider_refresh_lock = threading.Lock()
@@ -137,10 +137,14 @@ def _ensure_index_refresh(force=False):
     should_start = False
     with _index_lock:
         age = time.time() - _index_state["updated_at"] if _index_state["updated_at"] else None
-        stale = age is None or age >= SCAN_REFRESH_SECONDS
-        if (force or stale) and not _index_state["refreshing"] and not _scan_priority_event.is_set():
+        last_attempt_at = float(_index_state.get("last_attempt_at", 0.0) or 0.0)
+        last_success_at = float(_index_state.get("updated_at", 0.0) or 0.0)
+        cooldown_anchor = max(last_attempt_at, last_success_at)
+        stale = cooldown_anchor <= 0 or (time.time() - cooldown_anchor) >= SCAN_REFRESH_SECONDS
+        if stale and not _index_state["refreshing"] and not _scan_priority_event.is_set():
             _index_state["refreshing"] = True
             _index_state["started_at"] = time.time()
+            _index_state["last_attempt_at"] = _index_state["started_at"]
             _index_state["stage"] = "queued"
             should_start = True
     if should_start:
@@ -285,6 +289,10 @@ def _snapshot_response():
         payload["no_opportunity"] = bool(payload.get("no_opportunity", False))
         payload["status"] = "NO_OPPORTUNITY" if payload["no_opportunity"] else ("STALE_CACHE" if payload["stale"] else "OK")
         payload["refresh_interval_seconds"] = SCAN_REFRESH_SECONDS
+        payload["next_scan_in_seconds"] = max(0, int(SCAN_REFRESH_SECONDS - (time.time() - max(
+            float(_scan_state.get("last_attempt_at", 0.0) or 0.0),
+            float(_scan_state.get("updated_at", 0.0) or 0.0)
+        ))))
         return payload
     return {
         "success": True,
@@ -293,6 +301,7 @@ def _snapshot_response():
         "status": "DATA_UNAVAILABLE" if last_error else "INITIALIZING",
         "no_opportunity": False,
         "refresh_interval_seconds": SCAN_REFRESH_SECONDS,
+        "next_scan_in_seconds": max(0, int(SCAN_REFRESH_SECONDS - (time.time() - float(_scan_state.get("last_attempt_at", 0.0) or 0.0)))) if _scan_state.get("last_attempt_at") else 0,
         "count": 0, "scanned": 0, "successful": 0, "time_seconds": 0,
         "stocks": [], "top_opportunities": [], "indices": list(index_state["indices"]),
         "refreshing": refreshing or index_state["refreshing"],
